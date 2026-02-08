@@ -1,8 +1,12 @@
 // vim: set colorcolumn=85
 // vim: fdm=marker
 
+#define CIMGUI_DEFINE_ENUMS_AND_STRUCTS
+
+// include {{{
 #include "koh_lua.h"
 #include "koh_stages.h"
+
 #if defined(PLATFORM_WEB)
 #include <emscripten/emscripten.h>
 #else
@@ -12,10 +16,7 @@
 #include <dirent.h>
 #endif
 
-#define CIMGUI_DEFINE_ENUMS_AND_STRUCTS
-
-// include {{{
-
+#include "physfs.h"
 #include "cimgui.h"
 #include "cimgui_impl.h"
 #include "koh.h"
@@ -26,7 +27,6 @@
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
-
 // }}}
 
 Color color_background_clear = GRAY;
@@ -52,6 +52,8 @@ static StagesStore *ss = NULL;
 static Camera2D cam = {
     .zoom = 1.,
 };
+
+static Texture2D tex = {};
 
 static void gui_render() {
     rlImGuiBegin();
@@ -83,6 +85,8 @@ static void update(void) {
     BeginDrawing();
     ClearBackground(color_background_clear);
 
+    DrawTexture(tex, 0, 0, WHITE);
+
     koh_fpsmeter_draw();
 
     gui_render();
@@ -100,6 +104,77 @@ void sig_handler(int sig) {
     KOH_EXIT(EXIT_FAILURE);
 }
 #endif
+
+// Возвращает буфер и размер. Буфер нужно free().
+// Если хочешь гарантировать C-строку для текста — включи addNullTerminator=1.
+void *read_entire_file(const char* vpath, size_t* outSize, bool addNullTerminator) {
+    assert(vpath);
+    assert(outSize);
+
+    *outSize = 0;
+
+    PHYSFS_File* f = PHYSFS_openRead(vpath);
+    if (!f) {
+        printf(
+            "read_entire_file: could not load '%s' by PHYSFS_openRead()\n",
+            vpath
+        );
+        koh_fatal();
+    }
+
+    PHYSFS_sint64 len64 = PHYSFS_fileLength(f);
+    if (len64 < 0) {
+        PHYSFS_close(f);
+        printf("read_entire_file: PHYSFS_fileLength failed");
+        koh_fatal();
+    }
+
+    // На всякий случай проверим, что влезает в size_t (актуально для 32-бит).
+    if ((unsigned long long)len64 > (unsigned long long)(SIZE_MAX - (addNullTerminator ? 1 : 0))) {
+        PHYSFS_close(f);
+        printf("read_entire_file: file too large: %s\n", vpath);
+        return NULL;
+    }
+
+    size_t len = (size_t)len64;
+    size_t allocSize = len + (addNullTerminator ? 1 : 0);
+
+    void* data = malloc(allocSize);
+    if (!data) {
+        PHYSFS_close(f);
+        printf("read_entire_file: out of memory allocating %zu bytes\n", allocSize);
+        return NULL;
+    }
+
+    PHYSFS_sint64 got = PHYSFS_readBytes(f, data, (PHYSFS_sint64)len);
+    if (got < 0 || (size_t)got != len) {
+        //free(data);
+        PHYSFS_close(f);
+        printf("read_entire_file: PHYSFS_readBytes (whole file) failed\n");
+        return NULL;
+    }
+
+    if (addNullTerminator) 
+        ((char*)data)[len] = 0;
+
+    if (!PHYSFS_close(f)) {
+        //free(data);
+        printf("read_entire_file: PHYSFS_close failed\n");
+    }
+
+    *outSize = len;
+    return data;
+}
+
+void init() {
+    size_t data_sz = 0;
+    void *data = read_entire_file("assets/masha1_den.png", &data_sz, false);
+    Image img = LoadImageFromMemory(".png", data, data_sz);
+    tex = LoadTextureFromImage(img);
+    UnloadImage(img);
+    if (data)
+        free(data);
+}
 
 int main(int argc, char **argv) {
 #if !defined(PLATFORM_WEB)
@@ -134,16 +209,22 @@ int main(int argc, char **argv) {
 
     SetExitKey(KEY_NULL);
 
-    sc_init();
+    //sc_init();
     inotifier_init();
 
+    PHYSFS_init(argv[0]);
+    //PHYSFS_mount("assets", "/", 0);
+    PHYSFS_mount("assets", "assets", 0);
+    init();
+
     koh_fpsmeter_init();
-    sc_init_script();
+    //sc_init_script();
     koh_common_init();
 
     ss = stage_new(&(struct StageStoreSetup) {
         .stage_store_name = "main",
-        .l = sc_get_state(), // TODO: Зачем передавать Lua состояние?
+        //.l = sc_get_state(), // TODO: Зачем передавать Lua состояние?
+        .l = NULL,
     }, argc, argv);
 
     InitAudioDevice();
@@ -188,12 +269,14 @@ int main(int argc, char **argv) {
     koh_fpsmeter_shutdown();
     koh_render_shutdown();
     koh_common_shutdown();
-    sc_shutdown();
+    //sc_shutdown();
     sfx_shutdown();
     inotifier_shutdown();
     rlImGuiShutdown();
     CloseWindow();
     logger_shutdown();
+
+    PHYSFS_deinit();
 
     return EXIT_SUCCESS;
 }
